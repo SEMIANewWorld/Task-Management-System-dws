@@ -1,0 +1,492 @@
+import { COOKIE_NAME } from "@shared/const";
+import { getSessionCookieOptions } from "./_core/cookies";
+import { systemRouter } from "./_core/systemRouter";
+import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
+import { TRPCError } from "@trpc/server";
+import { z } from "zod";
+import * as db from "./db";
+import { generateWeeklySummary, generateAnalyticsInsights } from "./ai";
+
+// Admin-only procedure
+const adminProcedure = protectedProcedure.use(({ ctx, next }) => {
+  if (ctx.user.role !== "admin") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Admin access required" });
+  }
+  return next({ ctx });
+});
+
+// Manager or admin procedure
+const managerProcedure = protectedProcedure.use(({ ctx, next }) => {
+  if (ctx.user.role !== "admin" && ctx.user.role !== "manager") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Manager or admin access required" });
+  }
+  return next({ ctx });
+});
+
+export const appRouter = router({
+  system: systemRouter,
+  
+  auth: router({
+    me: publicProcedure.query(opts => opts.ctx.user),
+    logout: publicProcedure.mutation(({ ctx }) => {
+      const cookieOptions = getSessionCookieOptions(ctx.req);
+      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      return { success: true } as const;
+    }),
+  }),
+
+  // Project management
+  projects: router({
+    list: protectedProcedure
+      .input(z.object({
+        search: z.string().optional(),
+        status: z.enum(["not_started", "in_progress", "completed", "on_hold"]).optional(),
+      }).optional())
+      .query(async ({ ctx }) => {
+        const allProjects = await db.getAllProjects();
+        
+        // Filter projects based on user role and access
+        const userProjects = allProjects.filter(project => {
+          // Admins and managers see all projects
+          if (ctx.user.role === "admin" || ctx.user.role === "manager") {
+            return true;
+          }
+          // Regular users see projects they own or collaborate on
+          return project.ownerId === ctx.user.id;
+        });
+
+        return userProjects;
+      }),
+
+    getById: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input, ctx }) => {
+        const project = await db.getProjectById(input.id);
+        if (!project) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+        }
+
+        // Check access
+        const collaborators = await db.getProjectCollaborators(input.id);
+        const isCollaborator = collaborators.some(c => c.userId === ctx.user.id);
+        
+        if (
+          ctx.user.role !== "admin" &&
+          ctx.user.role !== "manager" &&
+          project.ownerId !== ctx.user.id &&
+          !isCollaborator
+        ) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Access denied" });
+        }
+
+        return { project, collaborators };
+      }),
+
+    create: managerProcedure
+      .input(z.object({
+        name: z.string().min(1),
+        description: z.string().optional(),
+        assignDate: z.date(),
+        dueDate: z.date(),
+        status: z.enum(["not_started", "in_progress", "completed", "on_hold"]).default("not_started"),
+        collaboratorIds: z.array(z.number()).optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const result = await db.createProject({
+          name: input.name,
+          description: input.description,
+          ownerId: ctx.user.id,
+          status: input.status,
+          assignDate: input.assignDate,
+          dueDate: input.dueDate,
+        });
+
+        const projectId = Number((result as any).insertId);
+
+        // Add collaborators
+        if (input.collaboratorIds && input.collaboratorIds.length > 0) {
+          for (const userId of input.collaboratorIds) {
+            await db.addProjectCollaborator(projectId, userId);
+          }
+        }
+
+        return { projectId };
+      }),
+
+    update: protectedProcedure
+      .input(z.object({
+        id: z.number(),
+        name: z.string().min(1).optional(),
+        description: z.string().optional(),
+        assignDate: z.date().optional(),
+        dueDate: z.date().optional(),
+        status: z.enum(["not_started", "in_progress", "completed", "on_hold"]).optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const project = await db.getProjectById(input.id);
+        if (!project) {
+          throw new TRPCError({ code: "NOT_FOUND" });
+        }
+
+        // Only owner, managers, and admins can update
+        if (
+          ctx.user.role !== "admin" &&
+          ctx.user.role !== "manager" &&
+          project.ownerId !== ctx.user.id
+        ) {
+          throw new TRPCError({ code: "FORBIDDEN" });
+        }
+
+        const { id, ...updateData } = input;
+        await db.updateProject(id, updateData);
+        return { success: true };
+      }),
+
+    delete: managerProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input }) => {
+        await db.deleteProject(input.id);
+        return { success: true };
+      }),
+  }),
+
+  // Task management
+  tasks: router({
+    listAll: protectedProcedure
+      .query(async ({ ctx }) => {
+        // Get all projects user has access to
+        const allProjects = await db.getAllProjects();
+        const accessibleProjects = allProjects.filter(project => {
+          if (ctx.user.role === "admin" || ctx.user.role === "manager") {
+            return true;
+          }
+          return project.ownerId === ctx.user.id;
+        });
+
+        // Get tasks from all accessible projects
+        const allTasks = [];
+        for (const project of accessibleProjects) {
+          const tasks = await db.getTasksByProject(project.id);
+          allTasks.push(...tasks);
+        }
+
+        return allTasks;
+      }),
+
+    listByProject: protectedProcedure
+      .input(z.object({ projectId: z.number() }))
+      .query(async ({ input, ctx }) => {
+        // Check project access first
+        const project = await db.getProjectById(input.projectId);
+        if (!project) {
+          throw new TRPCError({ code: "NOT_FOUND" });
+        }
+
+        const tasks = await db.getTasksByProject(input.projectId);
+        
+        // Filter tasks based on visibility rules
+        const visibleTasks = tasks.filter(task => {
+          // Admins and managers see all
+          if (ctx.user.role === "admin" || ctx.user.role === "manager") {
+            return true;
+          }
+          // Project owner sees all tasks
+          if (project.ownerId === ctx.user.id) {
+            return true;
+          }
+          // Task owner, assignee see their tasks
+          if (task.ownerId === ctx.user.id || task.assigneeId === ctx.user.id) {
+            return true;
+          }
+          // TODO: Check collaborators
+          return false;
+        });
+
+        return visibleTasks;
+      }),
+
+    getById: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input, ctx }) => {
+        const task = await db.getTaskById(input.id);
+        if (!task) {
+          throw new TRPCError({ code: "NOT_FOUND" });
+        }
+
+        // Check access
+        const project = await db.getProjectById(task.projectId);
+        const collaborators = await db.getTaskCollaborators(input.id);
+        const isCollaborator = collaborators.some(c => c.userId === ctx.user.id);
+
+        if (
+          ctx.user.role !== "admin" &&
+          ctx.user.role !== "manager" &&
+          project?.ownerId !== ctx.user.id &&
+          task.ownerId !== ctx.user.id &&
+          task.assigneeId !== ctx.user.id &&
+          !isCollaborator
+        ) {
+          throw new TRPCError({ code: "FORBIDDEN" });
+        }
+
+        const comments = await db.getCommentsByTask(input.id);
+        const attachments = await db.getAttachmentsByTask(input.id);
+
+        return { task, collaborators, comments, attachments };
+      }),
+
+    create: protectedProcedure
+      .input(z.object({
+        projectId: z.number(),
+        title: z.string().min(1),
+        description: z.string().optional(),
+        assigneeId: z.number().optional(),
+        priority: z.enum(["low", "medium", "high"]).default("medium"),
+        status: z.enum(["not_started", "in_progress", "blocked", "completed"]).default("not_started"),
+        assignDate: z.date(),
+        dueDate: z.date(),
+        collaboratorIds: z.array(z.number()).optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const result = await db.createTask({
+          projectId: input.projectId,
+          title: input.title,
+          description: input.description,
+          ownerId: ctx.user.id,
+          assigneeId: input.assigneeId,
+          priority: input.priority,
+          status: input.status,
+          assignDate: input.assignDate,
+          dueDate: input.dueDate,
+        });
+
+        const taskId = Number((result as any).insertId);
+
+        // Add collaborators
+        if (input.collaboratorIds && input.collaboratorIds.length > 0) {
+          for (const userId of input.collaboratorIds) {
+            await db.addTaskCollaborator(taskId, userId);
+          }
+        }
+
+        // Create notification for assignee
+        if (input.assigneeId && input.assigneeId !== ctx.user.id) {
+          await db.createNotification({
+            userId: input.assigneeId,
+            type: "task_assigned",
+            title: "New Task Assigned",
+            content: `You have been assigned to task: ${input.title}`,
+            relatedTaskId: taskId,
+            relatedProjectId: input.projectId,
+          });
+        }
+
+        return { taskId };
+      }),
+
+    update: protectedProcedure
+      .input(z.object({
+        id: z.number(),
+        title: z.string().optional(),
+        description: z.string().optional(),
+        assigneeId: z.number().optional(),
+        priority: z.enum(["low", "medium", "high"]).optional(),
+        status: z.enum(["not_started", "in_progress", "blocked", "completed"]).optional(),
+        assignDate: z.date().optional(),
+        dueDate: z.date().optional(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const task = await db.getTaskById(input.id);
+        if (!task) {
+          throw new TRPCError({ code: "NOT_FOUND" });
+        }
+
+        const { id, ...updateData } = input;
+        await db.updateTask(id, updateData);
+
+        // Notify on status change
+        if (input.status && input.status !== task.status) {
+          if (task.assigneeId && task.assigneeId !== ctx.user.id) {
+            await db.createNotification({
+              userId: task.assigneeId,
+              type: "status_change",
+              title: "Task Status Updated",
+              content: `Task "${task.title}" status changed to ${input.status}`,
+              relatedTaskId: task.id,
+              relatedProjectId: task.projectId,
+            });
+          }
+        }
+
+        return { success: true };
+      }),
+
+    delete: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input, ctx }) => {
+        const task = await db.getTaskById(input.id);
+        if (!task) {
+          throw new TRPCError({ code: "NOT_FOUND" });
+        }
+
+        // Only owner, managers, and admins can delete
+        if (
+          ctx.user.role !== "admin" &&
+          ctx.user.role !== "manager" &&
+          task.ownerId !== ctx.user.id
+        ) {
+          throw new TRPCError({ code: "FORBIDDEN" });
+        }
+
+        await db.deleteTask(input.id);
+        return { success: true };
+      }),
+  }),
+
+  // Comments
+  comments: router({
+    create: protectedProcedure
+      .input(z.object({
+        taskId: z.number(),
+        content: z.string().min(1),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const result = await db.createComment({
+          taskId: input.taskId,
+          userId: ctx.user.id,
+          content: input.content,
+        });
+
+        // Check for mentions (@username) and create notifications
+        const mentionRegex = /@(\w+)/g;
+        const mentions = input.content.match(mentionRegex);
+        
+        if (mentions) {
+          // TODO: Look up users by name and create notifications
+        }
+
+        return { commentId: Number((result as any).insertId) };
+      }),
+
+    listByTask: protectedProcedure
+      .input(z.object({ taskId: z.number() }))
+      .query(async ({ input }) => {
+        return await db.getCommentsByTask(input.taskId);
+      }),
+  }),
+
+  // Weekly updates
+  weeklyUpdates: router({
+    create: protectedProcedure
+      .input(z.object({
+        projectId: z.number(),
+        weekNumber: z.number(),
+        year: z.number(),
+        achievements: z.string(),
+        goals: z.string(),
+      }))
+      .mutation(async ({ input, ctx }) => {
+        const result = await db.createWeeklyUpdate({
+          projectId: input.projectId,
+          userId: ctx.user.id,
+          weekNumber: input.weekNumber,
+          year: input.year,
+          achievements: input.achievements,
+          goals: input.goals,
+        });
+
+        const updateId = Number((result as any).insertId);
+
+        // Generate AI summary in background
+        generateWeeklySummary(input.achievements, input.goals)
+          .then(summary => db.updateWeeklyUpdateSummary(updateId, summary))
+          .catch(err => console.error("Failed to generate AI summary:", err));
+
+        return { updateId };
+      }),
+
+    listByProject: protectedProcedure
+      .input(z.object({ projectId: z.number() }))
+      .query(async ({ input }) => {
+        return await db.getWeeklyUpdatesByProject(input.projectId);
+      }),
+  }),
+
+  // Notifications
+  notifications: router({
+    list: protectedProcedure.query(async ({ ctx }) => {
+      return await db.getUserNotifications(ctx.user.id);
+    }),
+
+    markAsRead: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input }) => {
+        await db.markNotificationAsRead(input.id);
+        return { success: true };
+      }),
+  }),
+
+  // Analytics
+  analytics: router({
+    dashboard: protectedProcedure
+      .input(z.object({
+        startDate: z.date().optional(),
+        endDate: z.date().optional(),
+      }).optional())
+      .query(async ({ ctx }) => {
+        const allProjects = await db.getAllProjects();
+        const allTasks = [];
+        
+        for (const project of allProjects) {
+          const tasks = await db.getTasksByProject(project.id);
+          allTasks.push(...tasks);
+        }
+
+        // Calculate metrics
+        const totalProjects = allProjects.length;
+        const completedProjects = allProjects.filter(p => p.status === "completed").length;
+        const projectCompletionRate = totalProjects > 0 ? (completedProjects / totalProjects) * 100 : 0;
+
+        const totalTasks = allTasks.length;
+        const completedTasks = allTasks.filter(t => t.status === "completed").length;
+        const taskCompletionRate = totalTasks > 0 ? (completedTasks / totalTasks) * 100 : 0;
+
+        const tasksByStatus = {
+          not_started: allTasks.filter(t => t.status === "not_started").length,
+          in_progress: allTasks.filter(t => t.status === "in_progress").length,
+          blocked: allTasks.filter(t => t.status === "blocked").length,
+          completed: completedTasks,
+        };
+
+        // Generate AI insights
+        const insights = await generateAnalyticsInsights({
+          projectCompletionRate,
+          taskCompletionRate,
+          totalProjects,
+          totalTasks,
+          tasksByStatus,
+        });
+
+        return {
+          projectCompletionRate,
+          taskCompletionRate,
+          totalProjects,
+          totalTasks,
+          tasksByStatus,
+          aiInsights: insights,
+        };
+      }),
+  }),
+
+  // Users (for dropdowns, etc.)
+  users: router({
+    list: protectedProcedure.query(async () => {
+      const dbInstance = await db.getDb();
+      if (!dbInstance) return [];
+      const { users } = await import("../drizzle/schema");
+      return await dbInstance.select().from(users);
+    }),
+  }),
+});
+
+export type AppRouter = typeof appRouter;
